@@ -3,6 +3,7 @@ import json
 import secrets
 import os
 import urllib.parse
+import httpx
 from datetime import timedelta
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
@@ -351,21 +352,53 @@ def patient_facing(c):
 
 @router.post("/consultations/{cid}/translate")
 async def translate(cid: str, body: dict, ctx: Ctx = Depends(need("consultations"))):
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
     lang = body.get("lang")
     if lang not in LANGS:
         raise HTTPException(400, "Supported languages: Hindi, Gujarati")
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise HTTPException(503, "AI translation is not configured")
     c = await own_consult(ctx, cid)
     src = patient_facing(c)
-    chat = LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=f"tr-{cid}-{lang}-{new_id()}",
-                   system_message=("You translate prescription text for patients. Keep medicine brand/generic names, numbers, doses and dates unchanged "
-                                   "(you may transliterate medicine names in brackets). Return ONLY valid JSON with the same keys and structure.")
-                   ).with_model("anthropic", "claude-sonnet-5-5")
     try:
-        raw = await chat.send_message(UserMessage(text=f"Translate the values into {LANGS[lang]}:\n{json.dumps(src, ensure_ascii=False)}"))
-        out = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-    except Exception:
-        raise HTTPException(502, "Translation service unavailable. You can type the translation manually.")
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                },
+                json={
+                    "model": "claude-sonnet-5-5",
+                    "max_tokens": 2048,
+                    "system": (
+                        "You translate prescription text for patients. Keep medicine "
+                        "brand/generic names, numbers, doses and dates unchanged "
+                        "(you may transliterate medicine names in brackets). "
+                        "Return ONLY valid JSON with the same keys and structure."
+                    ),
+                    "messages": [{
+                        "role": "user",
+                        "content": f"Translate the values into {LANGS[lang]}:\n{json.dumps(src, ensure_ascii=False)}",
+                    }],
+                },
+            )
+            response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
+            raise ValueError("Invalid translation response")
+        raw = "".join(
+            block.get("text", "")
+            for block in payload["content"]
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+        if not raw:
+            raise ValueError("Translation response did not contain text")
+        out = json.loads(raw)
+    except (httpx.RequestError, httpx.HTTPStatusError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(502, "Translation service unavailable. You can type the translation manually.") from exc
     await ctx.c("consultations").update({"id": cid}, {f"translations.{lang}": {"content": out, "reviewed": False, "source": "ai", "at": iso()}})
     return {"content": out, "reviewed": False, "source": "ai"}
 
